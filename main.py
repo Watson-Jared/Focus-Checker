@@ -7,8 +7,10 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 # ---------------- Settings ----------------
-YAW_LIMIT = 25        # degrees left/right from your calibrated pose
-PITCH_LIMIT = 20      # degrees up/down from your calibrated pose
+YAW_LIMIT = 25          # degrees left/right from your calibrated pose
+PITCH_LIMIT = 20        # degrees up/down from your calibrated pose
+ALPHA = 0.3             # NEW: smoothing, 0-1 (lower = smoother but slower)
+GRACE_SECONDS = 1.0     # NEW: how long you must look away before it counts
 SHOW_LANDMARKS = True
 # ------------------------------------------
 
@@ -40,10 +42,11 @@ landmarker = vision.FaceLandmarker.create_from_options(options)
 cap = cv2.VideoCapture(0)
 
 last_ts = -1                         # last timestamp given to MediaPipe
-total_away = 0.0                     # seconds spent looking away, all time
+total_away = 0.0                     # seconds spent away, all time
 last_time = time.perf_counter()      # when the previous frame was processed
-raw_yaw = raw_pitch = 0.0            # angles straight from MediaPipe
+smooth_yaw = smooth_pitch = None     # NEW: smoothed angles (None until first face)
 neutral_yaw = neutral_pitch = 0.0    # your calibrated "looking at screen" pose
+not_looking_since = None             # NEW: when the current look-away began
 
 while True:
     ok, frame = cap.read()
@@ -54,7 +57,6 @@ while True:
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-    # MediaPipe needs strictly increasing timestamps (in milliseconds)
     ts = int(time.perf_counter() * 1000)
     if ts <= last_ts:
         ts = last_ts + 1
@@ -72,20 +74,41 @@ while True:
 
         if result.facial_transformation_matrixes:
             raw_yaw, raw_pitch = head_angles(result.facial_transformation_matrixes[0])
-            yaw = angle_diff(raw_yaw, neutral_yaw)
-            pitch = angle_diff(raw_pitch, neutral_pitch)
+
+            # NEW: exponential moving average (wrap-safe thanks to angle_diff)
+            if smooth_yaw is None:
+                smooth_yaw, smooth_pitch = raw_yaw, raw_pitch
+            else:
+                smooth_yaw += ALPHA * angle_diff(raw_yaw, smooth_yaw)
+                smooth_pitch += ALPHA * angle_diff(raw_pitch, smooth_pitch)
+
+            yaw = angle_diff(smooth_yaw, neutral_yaw)
+            pitch = angle_diff(smooth_pitch, neutral_pitch)
             looking = is_looking(yaw, pitch)
 
-    # Timer: runs every frame (same indentation as the "if" above),
-    # so "no face found" counts as away too.
     now = time.perf_counter()
-    dt = now - last_time             # seconds since the previous frame
+    dt = now - last_time
     last_time = now
 
-    if not looking:
+    # NEW: grace period
+    if looking:
+        not_looking_since = None
+        away = False
+    else:
+        if not_looking_since is None:
+            not_looking_since = now
+        away = (now - not_looking_since) >= GRACE_SECONDS
+
+    if away:
         total_away += dt
 
-    label, color = ("LOOKING", (0, 200, 0)) if looking else ("AWAY", (0, 0, 255))
+    if looking:
+        label, color = "LOOKING", (0, 200, 0)
+    elif away:
+        label, color = "AWAY", (0, 0, 255)
+    else:
+        label, color = "...", (0, 165, 255)
+
     minutes, seconds = divmod(int(total_away), 60)
 
     cv2.putText(frame, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
@@ -93,19 +116,17 @@ while True:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     cv2.putText(frame, f"yaw {yaw:+.0f}  pitch {pitch:+.0f}", (10, 85),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-    cv2.putText(frame, f"raw yaw {raw_yaw:+.0f}  raw pitch {raw_pitch:+.0f}", (10, 110),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
 
     cv2.imshow("Focus Checker", frame)
 
     key = cv2.waitKey(1) & 0xFF
     if key == ord("q"):
         break
-    if key == ord("c"):              # calibrate: save current pose as "zero"
-        neutral_yaw = raw_yaw
-        neutral_pitch = raw_pitch
+    if key == ord("c") and smooth_yaw is not None:   # calibrate
+        neutral_yaw = smooth_yaw
+        neutral_pitch = smooth_pitch
         print(f"Calibrated: yaw {neutral_yaw:.1f}, pitch {neutral_pitch:.1f}")
-    if key == ord("r"):              # reset the away total
+    if key == ord("r"):                              # reset the away total
         total_away = 0.0
 
 cap.release()
